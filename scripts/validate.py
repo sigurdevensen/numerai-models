@@ -1,6 +1,4 @@
 """Per-era CORR validation using Numerai's own scoring implementation.
-
-Called from Mojo (src/train.mojo) via Python interop, and usable standalone from Python.
 """
 import numpy as np
 import pandas as pd

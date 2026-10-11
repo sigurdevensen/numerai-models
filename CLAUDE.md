@@ -44,6 +44,9 @@ pixi run mojo build --target-accelerator gfx942 -o /tmp/gpu_kernels src/claude-m
 ```
 
 The XGBoost baseline has no pixi task; run it directly: `pixi run python src/xgboost-model/main.py`.
+It trains on the GPU when one is usable (`--device auto`, the default; force with
+`--device cuda|cpu`), then switches the model to CPU before predicting/exporting, since Numerai
+Compute runs the pickle on CPU.
 
 To actually submit to Numerai Compute (a real, live change to your model — not run
 automatically by anything here):

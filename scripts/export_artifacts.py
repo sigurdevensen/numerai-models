@@ -1,6 +1,4 @@
 """Writes trained model artifacts (weights, feature set, holdout metrics) to disk.
-
-Called from Mojo (src/train.mojo) after the holdout validation gate passes.
 """
 import json
 from pathlib import Path

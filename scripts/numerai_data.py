@@ -1,6 +1,4 @@
 """Loads Numerai training data and prepares train/holdout arrays for the Mojo training pipeline.
-
-Called from Mojo (src/train.mojo) via Python interop, and usable standalone from Python.
 """
 import json
 from pathlib import Path

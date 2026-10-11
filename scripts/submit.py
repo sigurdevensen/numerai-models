@@ -1,7 +1,7 @@
 """Packages the trained Mojo model for Numerai Compute and (optionally) uploads it.
 
 Numerai Compute runs a pickled Python `predict(live_features) -> DataFrame`
-callable -- it cannot run a Mojo binary directly. This wraps the weights that
+callable. This wraps the weights that
 src/train.mojo exported to artifacts/ in a thin numpy predict() function that
 reproduces the trained linear model exactly, then cloudpickles it.
 
