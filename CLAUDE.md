@@ -4,112 +4,89 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this repo is
 
-Models for the Numerai tournament. Two independent, unconnected model tracks live side by side:
+Models for the Numerai tournament. There is currently one model track:
 
-- `src/claude-model/` — a from-scratch ridge-regression model, trained by a native Mojo
-  training loop (the point being to actually use Mojo/GPU, not just Python).
-- `src/xgboost-model/` — a plain Python/XGBoost baseline script.
+- `src/xgboost-model/` — an XGBoost regressor with era-based holdout validation and partial
+  feature neutralization, exported as a Numerai Compute pickle.
 
-Both tracks share the same data-loading and scoring code in `scripts/` via Python (Mojo calls
-into it through Python interop; the XGBoost script imports it directly).
+The user writes most of the code themselves; help with debugging and speed-ups, and match
+the existing style rather than restructuring.
+
+An earlier Mojo ridge-regression track (`src/claude-model/`) and the pixi environment were
+removed (`ff1d734`, `9016b1f`). Some leftovers still reference them — see Gotchas.
 
 ## Environment
 
-Mojo does not run natively on Windows. Everything here runs inside WSL2 (Ubuntu) via
-[pixi](https://pixi.sh) — see `src/claude-model/setup.md` for one-time setup
-(`wsl --install -d Ubuntu`, then `curl -fsSL https://pixi.sh/install.sh | sh` and `pixi install`
-inside that distro). `pixi.toml` pins `mojo`, `python` 3.14, `numpy`, `pandas`, `pyarrow`, and
-`max` (the GPU/accelerator runtime) from Modular's conda channel, plus `numerapi`,
-`cloudpickle`, `numerai-tools`, and `xgboost` from PyPI.
-Only use pixi for mojo. Python is ran native on windows, so you use the systems python to run python scripts.
+Plain Python on Windows, using the system Python (3.11, matching Numerai Compute's
+`Python 3.11` docker image — keep these in sync, a mismatch fails at pickle-execution time on
+Numerai's side, not at upload). No pixi/WSL anymore.
+
+Dependencies: `numpy`, `pandas`, `pyarrow`, `xgboost`, `numerai-tools`, `numerapi`,
+`cloudpickle`, `matplotlib`. `.vscode/settings.json` adds `./scripts` to the analysis path
+because the model code imports from `scripts/` via `sys.path`.
 
 ## Commands
 
 ```bash
-pixi install                          # set up the environment
-pixi run pull-data                    # scripts/pull_data.py: downloads data/v5.3/{train.parquet,features.json} (~3GB) if missing
-pixi run train                        # fit -> validate -> export (see gotcha below)
-pixi run submit-package               # scripts/submit.py package: packages artifacts/ into artifacts/model.pkl
+python scripts/pull_data.py                       # downloads features.json + train.parquet (~3GB)
+python src/xgboost-model/main.py                  # train -> validate -> export (--device auto|cuda|cpu)
+python scripts/numerai_data.py                    # smoke-test data loading and print shapes
 ```
 
-**Gotcha:** `pixi.toml`'s `train`, `gpu-check-nvidia`, and `gpu-check-amd` tasks point at
-`src/train.mojo` / `src/gpu_kernels.mojo`, but those files actually live under
-`src/claude-model/` (moved there per commit `07173b7` without updating `pixi.toml`). Run the
-real paths directly until `pixi.toml` is fixed, e.g.:
+There are no tests or linters configured.
 
-```bash
-pixi run mojo run src/claude-model/train.mojo
-pixi run mojo build --target-accelerator sm_80 -o /tmp/gpu_kernels src/claude-model/gpu_kernels.mojo   # NVIDIA
-pixi run mojo build --target-accelerator gfx942 -o /tmp/gpu_kernels src/claude-model/gpu_kernels.mojo  # AMD
-```
+## Architecture
 
-The XGBoost baseline has no pixi task; run it directly: `pixi run python src/xgboost-model/main.py`.
-It trains on the GPU when one is usable (`--device auto`, the default; force with
-`--device cuda|cpu`), then switches the model to CPU before predicting/exporting, since Numerai
-Compute runs the pickle on CPU.
+`src/xgboost-model/main.py::train` orchestrates:
 
-To actually submit to Numerai Compute (a real, live change to your model — not run
-automatically by anything here):
+1. `scripts/numerai_data.py::load_split` — reads `data/v5.3/train.parquet` with the given
+   feature set from `data/features.json` (`"small"`), holds out the most recent 60 eras,
+   embargoes the 13 before them (the target looks ~13 weekly eras ahead), scales raw `[0,4]`
+   features to `[0,1]`, then standardizes with mean/std from the fit split only. Returns
+   mean/std so the exported predictor can apply the identical transform.
+2. `XGBRegressor` fit (`n_estimators=2000, lr=0.01, max_depth=5, colsample_bytree=0.1`,
+   `hist`). `pick_device` uses CUDA if the xgboost build supports it and a GPU works; after
+   fitting the model is switched to `device="cpu"` because Numerai Compute runs on CPU.
+3. `neutralization.py::neutralize_per_era` — neutralizes holdout predictions against the
+   features within each era via `numerai_tools.scoring.neutralize`. A sweep over
+   `NEUTRALIZATION_SWEEP` is printed for comparison; `NEUTRALIZATION_PROPORTION` (0.5) is
+   the one actually used.
+4. `scripts/validate.py::per_era_corr` — per-era Numerai CORR (`numerai_corr`), returning
+   mean/std/sharpe/passed.
+5. **Holdout gate**: only if mean CORR > 0 and Sharpe > 0.3 does it write
+   `artifacts/xgboost_model.pkl` (`serialization.py::generate_pkl`) and
+   `artifacts/xgboost_model.json`. A failing run writes nothing.
+6. `visualize.py::plot_corr` — per-era and cumulative CORR plots (blocks on `plt.show()`).
 
-```bash
-export NUMERAI_PUBLIC_ID=...
-export NUMERAI_SECRET_KEY=...   # needs the upload_submission scope
-pixi run python scripts/submit.py upload --model-id <your-model-uuid>
-```
+### Submission pickle
 
-`--docker-image` (default `"Python 3.11"`) must match the Python version Numerai runs the
-pickle under (check `NumerAPI().model_upload_docker_images()`); a mismatch fails at
-pickle-execution time on Numerai's side, not at upload time.
+Numerai Compute runs a cloudpickled `predict(live_features) -> DataFrame` callable.
+`main.py::make_predict` builds it as a closure over the model, feature set, mean/std and
+neutralization proportion. It **must mirror training preprocessing step for step**: `/4.0`,
+standardize with the baked-in fit-time mean/std, predict, neutralize (live data is one era,
+so the whole frame at once), then rank to `[0,1]`. Any change to `load_split`'s preprocessing
+or to the neutralization must be reflected here.
 
-## Architecture: the Mojo pipeline (`src/claude-model/`)
+## Gotchas
 
-`train.mojo` orchestrates the pipeline but delegates anything that needs pandas/pyarrow or
-Numerai's reference scoring to Python via Mojo's Python interop — it never reimplements data
-loading or CORR scoring in Mojo:
+- `scripts/pull_data.py` saves to `data/train.parquet`, but `load_split` reads
+  `data/v5.3/train.parquet`. Move the file (or fix the script) after pulling.
+- `scripts/submit.py` and `scripts/export_artifacts.py` are leftovers from the Mojo model:
+  `submit.py package`/`upload` builds and uploads `artifacts/model.pkl` from
+  `weights.npy`/`model_meta.json`, **not** the XGBoost pickle. Don't use it for the XGBoost
+  model without updating it. Docstrings in `numerai_data.py`/`validate.py` also still mention
+  Mojo.
+- `requirements.txt` is empty (a UTF-16 BOM only), so `pip install -r requirements.txt`
+  installs nothing.
+- `.gitattributes` and `.gitignore` still have pixi entries.
 
-1. `scripts/numerai_data.py::load_split` — reads `data/v5.3/train.parquet`, era-splits it into
-   fit/holdout (holding out the most recent `HOLDOUT_ERAS` eras, embargoing `EMBARGO_ERAS`
-   immediately before them since the target looks ~13 weekly eras into the future), scales raw
-   `[0,4]` features to `[0,1]`, then standardizes using mean/std computed from the fit split
-   only. Returns the mean/std alongside the arrays so export/inference can apply the identical
-   transform later.
-2. `src/claude-model/linear_model.mojo::RidgeRegression` — native Mojo full-batch gradient
-   descent (CPU). This is the actual training loop; everything else is glue.
-3. `scripts/validate.py::per_era_corr` — scores holdout predictions with Numerai's own
-   `numerai_tools.scoring.numerai_corr`, per era, returning mean/std/sharpe.
-4. `scripts/export_artifacts.py::save` — only called if the holdout check passes.
-
-**The holdout gate is load-bearing**: `train.mojo` raises and refuses to write `artifacts/` at
-all if mean CORR or Sharpe falls at/below `MIN_MEAN_CORR`/`MIN_SHARPE` (constants at the top of
-`train.mojo`), so a stale `model.pkl` can never be produced by a run that didn't validate.
-
-**CPU vs GPU split**: `gpu_kernels.mojo` reimplements the same matvec/gradient math as real Mojo
-GPU kernels, but lives in a separate file/binary from `train.mojo` rather than as a
-runtime-selected branch. This is deliberate, not incidental: Mojo instantiates every reachable
-function at compile time regardless of which branch runs, so a `DeviceContext()` call anywhere
-in the binary fails to build on a host without a GPU — even behind a `has_accelerator()` check.
-Without physical GPU hardware, `gpu_kernels.mojo` can still be compile-checked (not executed) by
-cross-compiling with `--target-accelerator` (see Commands above).
-
-`FEATURE_SET` (currently `"small"`, defined against `data/features.json`'s `feature_sets`),
-`HOLDOUT_ERAS`, `EMBARGO_ERAS`, `LEARNING_RATE`, `L2`, and `EPOCHS` are all `comptime` constants
-at the top of `train.mojo`.
-
-## Submission packaging
-
-Numerai Compute runs a pickled Python `predict(live_features) -> DataFrame` callable — it
-cannot run a Mojo binary directly. `scripts/submit.py::package` wraps the weights/mean/std/bias
-that `train.mojo` exported to `artifacts/` in a plain numpy `predict()` closure that reproduces
-the trained linear model exactly (must mirror `numerai_data.py`'s preprocessing step for step:
-scale by `/4.0`, then standardize with the baked-in fit-time mean/std), then cloudpickles it to
-`artifacts/model.pkl`.
+Uploading to Numerai is a real, live change to the user's model — never do it unless asked.
 
 ## Data & artifacts
 
-- `data/v5.3/train.parquet`, `data/features.json` — pulled via `pixi run pull-data`; gitignored.
-- `artifacts/` — `weights.npy`, `feature_mean.npy`, `feature_std.npy`, `model_meta.json`
-  (bias, feature set, holdout metrics), `model.pkl`. All regenerated by `pixi run train` +
-  `pixi run submit-package`; gitignored except `.gitkeep`.
-- `example-scripts/` — a vendored clone of Numerai's own example-scripts repo (has its own
-  `.git`, gitignored from this repo entirely). Reference notebooks only, not part of this
-  project's build.
+- `data/features.json` is committed; `data/v5.3/train.parquet` is gitignored.
+- `artifacts/` is gitignored except `.gitkeep`. It may contain stale Mojo outputs
+  (`weights.npy`, `model.pkl`, ...) alongside `xgboost_model.{pkl,json}`.
+- `example-scripts/` (if present) is a vendored clone of Numerai's example-scripts repo,
+  gitignored — reference only.
+- `docs/superpowers/` holds the spec/plan for the XGBoost submission pickle.
