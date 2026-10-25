@@ -39,24 +39,30 @@ There are no tests or linters configured.
 
 `src/xgboost-model/main.py::train` orchestrates:
 
-1. `scripts/numerai_data.py::load_split` — reads `data/v5.3/train.parquet` with the given
-   feature set from `data/features.json` (`"small"`), holds out the most recent 60 eras,
-   embargoes the 13 before them (the target looks ~13 weekly eras ahead), scales raw `[0,4]`
-   features to `[0,1]`, then standardizes with mean/std from the fit split only. Returns
-   mean/std so the exported predictor can apply the identical transform.
-2. `XGBRegressor` fit (`n_estimators=2000, lr=0.01, max_depth=5, colsample_bytree=0.1`,
-   `hist`). `pick_device` uses CUDA if the xgboost build supports it and a GPU works; after
-   fitting the model is switched to `device="cpu"` because Numerai Compute runs on CPU.
-3. `neutralization.py::neutralize_per_era` — neutralizes holdout predictions against the
-   features within each era via `numerai_tools.scoring.neutralize`. A sweep over
-   `NEUTRALIZATION_SWEEP` is printed for comparison; `NEUTRALIZATION_PROPORTION` (0.5) is
-   the one actually used.
-4. `scripts/validate.py::per_era_corr` — per-era Numerai CORR (`numerai_corr`), returning
-   mean/std/sharpe/passed.
-5. **Holdout gate**: only if mean CORR > 0 and Sharpe > 0.3 does it write
+1. `scripts/numerai_data.py::load_frame` — reads `data/v5.3/train.parquet` (era, `target`,
+   and the union of the `"small"` model features and `"medium"` proxy features, kept as raw
+   int8). `target` is `target_ender_60`, so CORR against it is CORR60.
+2. `walk_forward_folds` — the most recent 60 eras are the final holdout, 13 embargoed eras
+   before it; the 4×52 eras before that are walk-forward CV test blocks, each fitted on all
+   earlier eras minus a 13-era embargo. Per split, features are scaled `/4` and standardized
+   with mean/std from that split's fit eras only (`scale_features`, `standardize`).
+3. `fit_model` — `XGBRegressor(**MODEL_PARAMS)` (`n_estimators=2000, lr=0.01, max_depth=5,
+   colsample_bytree=0.1`, `hist`), then switched to `device="cpu"` because Numerai Compute
+   runs on CPU. `pick_device` uses CUDA only if a GPU is actually visible (xgboost otherwise
+   warns and silently falls back to CPU).
+4. MMC needs meta-model predictions: `validate.py::load_meta_model` uses
+   `data/v5.3/meta_model.parquet` if present (an era uses it only if it covers every row);
+   otherwise `meta_model_for` trains a **proxy** (same recipe on `"medium"` features, every 4th
+   fit era). Proxy MMC is a rough guide, not real MMC. The run prints which was used.
+5. CV: out-of-fold predictions are neutralized per era (`neutralization.py`) at each
+   `NEUTRALIZATION_SWEEP` proportion and scored by `validate.py::payout_summary`
+   (`3×CORR60 + 15×MMC60` per era, then `PAYOUT_FACTOR` and the ±5% clip). The proportion with
+   the best mean unclipped score is chosen — the holdout is never used for selection.
+6. **Holdout gate**: the final split is scored once with the chosen proportion; only if mean
+   CORR > 0 and Sharpe > 0.3 is the model **refit on all eras** and written to
    `artifacts/xgboost_model.pkl` (`serialization.py::generate_pkl`) and
    `artifacts/xgboost_model.json`. A failing run writes nothing.
-6. `visualize.py::plot_corr` — per-era and cumulative CORR plots (blocks on `plt.show()`).
+7. `visualize.py::plot_corr` — per-era and cumulative holdout CORR plots (blocks on `plt.show()`).
 
 ### Submission pickle
 
@@ -64,7 +70,7 @@ Numerai Compute runs a cloudpickled `predict(live_features) -> DataFrame` callab
 `main.py::make_predict` builds it as a closure over the model, feature set, mean/std and
 neutralization proportion. It **must mirror training preprocessing step for step**: `/4.0`,
 standardize with the baked-in fit-time mean/std, predict, neutralize (live data is one era,
-so the whole frame at once), then rank to `[0,1]`. Any change to `load_split`'s preprocessing
+so the whole frame at once), then rank to `[0,1]`. Any change to `scale_features`/`standardize`
 or to the neutralization must be reflected here.
 
 ## Gotchas

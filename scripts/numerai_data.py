@@ -73,6 +73,58 @@ def load_split(feature_set_name="small", holdout_eras=60, embargo_eras=13):
     return feature_set, fit_X, fit_y, holdout_X, holdout_y, holdout_eras_arr, mean, std
 
 
+def load_frame(feature_set_names=("small",)):
+    """Reads era/target plus the union of the given feature sets, indexed by id.
+
+    Features stay as raw int8 [0, 4] to keep memory down (the "medium" set is ~780
+    columns); convert per split with `scale_features`.
+    """
+    sets = {name: load_feature_set(name) for name in feature_set_names}
+    columns = list(dict.fromkeys(f for s in sets.values() for f in s))
+    train_path = DATA_DIR / DATA_VERSION / "train.parquet"
+    df = pd.read_parquet(train_path, columns=["era", "target"] + columns)
+    df = df.dropna(subset=["target"])
+    df["era"] = df["era"].astype(int)
+    return sets, df
+
+
+def scale_features(df, feature_set):
+    """Raw [0, 4] features -> float32 [0, 1], the same scaling predict() applies live."""
+    return np.ascontiguousarray(df[feature_set].to_numpy(dtype=np.float32) / 4.0)
+
+
+def standardize(fit_X, *others):
+    """Standardizes with mean/std from `fit_X` only; returns (mean, std, fit_X, *others)."""
+    mean = fit_X.mean(axis=0).astype(np.float32)
+    std = fit_X.std(axis=0).astype(np.float32)
+    std[std == 0] = 1.0
+    return (mean, std) + tuple((X - mean) / std for X in (fit_X,) + others)
+
+
+def walk_forward_folds(eras, n_folds=4, test_eras=52, holdout_eras=60, embargo_eras=13):
+    """Returns (cv_folds, final_split), each split being (fit_era_set, test_era_set).
+
+    The most recent `holdout_eras` form the final holdout, used once for the export
+    gate. The `n_folds * test_eras` eras before it (after an embargo) are cut into
+    consecutive test blocks; each fold fits on every era before its block minus a
+    `embargo_eras` gap, since the target looks ~13 weekly eras ahead. Walk-forward
+    rather than k-fold, so a fold never trains on eras after the ones it is scored on.
+    """
+    eras = sorted(set(eras))
+    holdout = eras[-holdout_eras:]
+    final_fit = eras[: -(holdout_eras + embargo_eras)]
+    final_split = (set(final_fit), set(holdout))
+
+    folds = []
+    dev = final_fit
+    for k in range(n_folds, 0, -1):
+        start = len(dev) - k * test_eras
+        test = dev[start : start + test_eras]
+        fit = dev[: start - embargo_eras]
+        folds.append((set(fit), set(test)))
+    return folds, final_split
+
+
 if __name__ == "__main__":
     import time
 
