@@ -2,97 +2,104 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-## What this repo is
+## Status: being rebuilt for Numerai v6
 
-Models for the Numerai tournament. There is currently one model track:
+The plan is `docs/superpowers/plans/2026-12-22-numerai-v6-rework.md`. **None of its steps are
+implemented yet.** Update this section, Commands and Layout as each step lands.
 
-- `src/xgboost-model/` — an XGBoost regressor with era-based holdout validation and partial
-  feature neutralization, exported as a Numerai Compute pickle.
+Everything in `src/xgboost-model/` and `scripts/` is the old v5.3 pipeline. It is obsolete and
+will be deleted:
 
-The user writes most of the code themselves; help with debugging and speed-ups, and match
-the existing style rather than restructuring.
+- v5.3 and v6.0 share no feature names, and Compute accepts only v6.0 models, so nothing it
+  exports can run on live data.
+- It optimises a payout formula that ended with round 1392.
+- `scripts/submit.py` packages and uploads an even older Mojo model. Never run it.
 
-An earlier Mojo ridge-regression track (`src/claude-model/`) and the pixi environment were
-removed (`ff1d734`, `9016b1f`). Some leftovers still reference them — see Gotchas.
+Don't patch, extend or use the old code as a reference. During the rework, restructure freely,
+but keep the result plain: small modules and functions, no framework.
+
+## Tournament facts (checked 2026-12-22)
+
+These change often. Re-check the [scoring](https://docs.numer.ai/numerai-tournament/scoring) and
+[staking](https://docs.numer.ai/numerai-tournament/staking) docs before relying on them.
+
+- Payout by round:
+  - 1393 onwards: `8×NCORR + 32×NMMC`, return clipped to -100%..+200%.
+  - 1433 onwards (planned 1 Jan 2027): `16×NBMC + 32×NMMC`, same clip.
+- All scores use `target_jupiter_60`: 60 business days, after a 2-day lag.
+- **NCORR**: correlation of the neutralized prediction with the target. **NMMC** / **NBMC**: its
+  contribution beyond the Meta Model / the `lgbm_jupiter_60` benchmark. Copying the benchmark
+  earns no NBMC.
+- **Churn**: since round 1399, mean neutral churn above 0.1 against the five preceding rounds
+  reduces positive payouts.
+
+## Data: v6.0
+
+- Rows are keyed by `date` + `numerai_ticker`. There is no `id` or `era` column, and the parquet
+  index is a plain RangeIndex.
+- Dates are weekly: train is 2003-01-03 to 2018-12-28, validation starts 2019-01-04. Live rounds
+  are daily, so weekly churn is only a proxy for live churn.
+- Validation rows with `data_type == "test"` have no matured target. Drop them.
+- Use `target_jupiter_60` explicitly. `target` is only an alias and can change.
+- 1,017 features are int8 bins 0-4. Another 22 are floats that can be NaN. `feature_country` is
+  text: exclude it.
+- Neutralizers are separate files with 300 columns and one parquet row group per date. Read them
+  a date at a time. Skip `train_neutralizer.parquet` (7.4 GB): scoring starts in 2019.
+- No historical Meta Model file is published, so NMMC **cannot be backtested**. Never label a
+  benchmark-based score as NMMC or as payout.
+- Numerai deleted v5.x from its servers. Don't delete a local v5.3 file without asking.
+
+## Validation rules
+
+- Split by date only, never by random rows. Purge 16 weeks before every test block.
+- Use walk-forward folds from 2019. The last 104 labelled weeks are the holdout: open it once,
+  for a frozen recipe, and never use it to choose anything.
+- Select on mean NBMC. Always report NCORR and churn next to it.
+- 60-day targets overlap, so weekly scores are not independent. Compare models with a paired
+  bootstrap on blocks of at least 13 weeks, not a plain Sharpe.
+- Score with `numerai-tools`; don't reimplement the metrics without a parity test.
+- Log every run, including the losers.
+- Sanity reference: on 24 sampled weeks the benchmark had NCORR 0.043 and weekly churn 0.071.
+
+## Submission pickle
+
+Compute calls a cloudpickled `predict(live_features, live_benchmark_models) -> DataFrame`.
+
+- Limits: 1 CPU, 4 GB RAM, 10 minutes, no internet. Neutralizers are not passed in.
+- Return a `prediction` column between 0 and 1, no NaN, with the input's row index unchanged.
+- Preprocessing must match training exactly, including feature order.
+- Pickle our own package by value (`cloudpickle.register_pickle_by_value`). Compute doesn't have
+  it installed.
+- Don't import `numerai_tools` inside `predict`: Compute has 0.4.0, which lacks the v6 metrics.
+- Test every pickle with `predict.py` from
+  [numerai-predict](https://github.com/numerai/numerai-predict) before calling it done.
+
+Uploading to Numerai is a real, live change to the user's model, and staking risks real money.
+Never do either unless asked.
 
 ## Environment
 
-Plain Python on Windows, using the system Python (3.11, matching Numerai Compute's
-`Python 3.11` docker image — keep these in sync, a mismatch fails at pickle-execution time on
-Numerai's side, not at upload). No pixi/WSL anymore.
+Windows, Python 3.11, CPU only (32 GB RAM, limited disk space). Compute's 3.11 image pins
+`xgboost==3.0.2`, `numpy==2.1.3`, `pandas==2.3.1` and `cloudpickle==3.1.1`. The system Python has
+newer versions, so train and export from a venv with the pinned ones (plan step 1, not created
+yet). `numerai-tools` is the exception: use 0.7.2 locally for scoring.
 
-Dependencies: `numpy`, `pandas`, `pyarrow`, `xgboost`, `numerai-tools`, `numerapi`,
-`cloudpickle`, `matplotlib`. `.vscode/settings.json` adds `./scripts` to the analysis path
-because the model code imports from `scripts/` via `sys.path`.
+`requirements.txt` is currently empty.
 
 ## Commands
 
-```bash
-python scripts/pull_data.py                       # downloads features.json + train.parquet (~3GB)
-python src/xgboost-model/main.py                  # train -> validate -> export (--device auto|cuda|cpu)
-python scripts/numerai_data.py                    # smoke-test data loading and print shapes
-```
+No v6 commands, tests or linters exist yet. The planned entry point is a CLI with `download`,
+`experiment`, `holdout`, `export` and `upload`.
 
-There are no tests or linters configured.
+## Layout
 
-## Architecture
+- `src/numerai_models/` (planned): `data.py`, `splits.py`, `model.py`, `scoring.py`,
+  `predict.py`, `cli.py`.
+- `data/features.json` is committed but is still the v5.3 version. Parquet data is not committed.
+- `artifacts/` is gitignored except `.gitkeep`. Its current contents are obsolete v5.3 and Mojo
+  models.
+- `docs/superpowers/` holds specs and plans. The 2026-09-27 ones describe the old pipeline.
 
-`src/xgboost-model/main.py::train` orchestrates:
+## Git
 
-1. `scripts/numerai_data.py::load_frame` — reads `data/v5.3/train.parquet` (era, `target`,
-   and the union of the `"small"` model features and `"medium"` proxy features, kept as raw
-   int8). `target` is `target_ender_60`, so CORR against it is CORR60.
-2. `walk_forward_folds` — the most recent 60 eras are the final holdout, 13 embargoed eras
-   before it; the 4×52 eras before that are walk-forward CV test blocks, each fitted on all
-   earlier eras minus a 13-era embargo. Per split, features are scaled `/4` and standardized
-   with mean/std from that split's fit eras only (`scale_features`, `standardize`).
-3. `fit_model` — `XGBRegressor(**MODEL_PARAMS)` (`n_estimators=2000, lr=0.01, max_depth=5,
-   colsample_bytree=0.1`, `hist`), then switched to `device="cpu"` because Numerai Compute
-   runs on CPU. `pick_device` uses CUDA only if a GPU is actually visible (xgboost otherwise
-   warns and silently falls back to CPU).
-4. MMC needs meta-model predictions: `validate.py::load_meta_model` uses
-   `data/v5.3/meta_model.parquet` if present (an era uses it only if it covers every row);
-   otherwise `meta_model_for` trains a **proxy** (same recipe on `"medium"` features, every 4th
-   fit era). Proxy MMC is a rough guide, not real MMC. The run prints which was used.
-5. CV: out-of-fold predictions are neutralized per era (`neutralization.py`) at each
-   `NEUTRALIZATION_SWEEP` proportion and scored by `validate.py::payout_summary`
-   (`3×CORR60 + 15×MMC60` per era, then `PAYOUT_FACTOR` and the ±5% clip). The proportion with
-   the best mean unclipped score is chosen — the holdout is never used for selection.
-6. **Holdout gate**: the final split is scored once with the chosen proportion; only if mean
-   CORR > 0 and Sharpe > 0.3 is the model **refit on all eras** and written to
-   `artifacts/xgboost_model.pkl` (`serialization.py::generate_pkl`) and
-   `artifacts/xgboost_model.json`. A failing run writes nothing.
-7. `visualize.py::plot_corr` — per-era and cumulative holdout CORR plots (blocks on `plt.show()`).
-
-### Submission pickle
-
-Numerai Compute runs a cloudpickled `predict(live_features) -> DataFrame` callable.
-`main.py::make_predict` builds it as a closure over the model, feature set, mean/std and
-neutralization proportion. It **must mirror training preprocessing step for step**: `/4.0`,
-standardize with the baked-in fit-time mean/std, predict, neutralize (live data is one era,
-so the whole frame at once), then rank to `[0,1]`. Any change to `scale_features`/`standardize`
-or to the neutralization must be reflected here.
-
-## Gotchas
-
-- `scripts/pull_data.py` saves to `data/train.parquet`, but `load_split` reads
-  `data/v5.3/train.parquet`. Move the file (or fix the script) after pulling.
-- `scripts/submit.py` and `scripts/export_artifacts.py` are leftovers from the Mojo model:
-  `submit.py package`/`upload` builds and uploads `artifacts/model.pkl` from
-  `weights.npy`/`model_meta.json`, **not** the XGBoost pickle. Don't use it for the XGBoost
-  model without updating it. Docstrings in `numerai_data.py`/`validate.py` also still mention
-  Mojo.
-- `requirements.txt` is empty (a UTF-16 BOM only), so `pip install -r requirements.txt`
-  installs nothing.
-- `.gitattributes` and `.gitignore` still have pixi entries.
-
-Uploading to Numerai is a real, live change to the user's model — never do it unless asked.
-
-## Data & artifacts
-
-- `data/features.json` is committed; `data/v5.3/train.parquet` is gitignored.
-- `artifacts/` is gitignored except `.gitkeep`. It may contain stale Mojo outputs
-  (`weights.npy`, `model.pkl`, ...) alongside `xgboost_model.{pkl,json}`.
-- `example-scripts/` (if present) is a vendored clone of Numerai's example-scripts repo,
-  gitignored — reference only.
-- `docs/superpowers/` holds the spec/plan for the XGBoost submission pickle.
+Use conventional commits, subject line only, with no commit message body.
