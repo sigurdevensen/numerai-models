@@ -1,56 +1,41 @@
 # Numer.ai Models
 
-Models for [Numerai](https://numer.ai). The code is mostly written by me, though I don't mind using Claude for debugging and to speed up development.
+Models for the [Numerai](https://numer.ai) tournament, being rebuilt for the v6.0 dataset. There is no submittable model yet.
 
-The current model is an XGBoost regressor (`src/xgboost-model/`) trained on Numerai's v5.3 data with the `small` feature set, era-aware holdout validation, and partial feature neutralization.
+The current model is XGBoost trained on `target_jupiter_60`. It is judged on NBMC, its contribution beyond Numerai's own benchmark model, using purged walk-forward validation. The [rework plan](docs/superpowers/plans/2026-12-22-numerai-v6-rework.md) has the reasoning and next steps.
 
 ## Structure
 
 ```bash
-scripts/             shared data loading, per-era CORR scoring, Numerai upload
-src/xgboost-model/   XGBoost model: training, neutralization, pickling, plots
-data/                pulled datasets (gitignored except features.json)
-artifacts/           trained model outputs (gitignored)
+src/numerai_models/  data loading, splits, model, scoring and the command line
+tests/               tests on synthetic data
+experiments.csv      log of experiment results
+data/                downloaded datasets (gitignored)
+artifacts/           models and predictions (gitignored)
 ```
 
 ## Running it
 
-Plain Python, run with the system Python (3.11, to match Numerai Compute's `Python 3.11` image).
-Dependencies: `numpy`, `pandas`, `pyarrow`, `xgboost`, `numerai-tools`, `numerapi`, `cloudpickle`, `matplotlib`.
-
-**Get the data:**
+Needs Python 3.11, to match the Numerai Compute versions pinned in `requirements.txt`. On Windows:
 
 ```bash
-python scripts/pull_data.py
-```
+python -m venv .venv
+.venv/Scripts/python -m pip install -r requirements.txt
+.venv/Scripts/python -m pip install --no-deps -e .
 
-The training loader expects the parquet at `data/v5.3/train.parquet`, but `pull_data.py` currently writes it to `data/train.parquet` - move it into `data/v5.3/` after downloading.
-
-**Train:**
-
-```bash
-python src/xgboost-model/main.py              # --device auto (default) | cuda | cpu
-```
-
-This trains on the GPU if one is usable, prints holdout CORR for a sweep of neutralization proportions, and, if the holdout check passes (mean CORR > 0 and Sharpe > 0.3), writes `artifacts/xgboost_model.pkl` (the Numerai Compute submission) and `artifacts/xgboost_model.json`. It then shows per-era and cumulative CORR plots.
-
-**Submit to Numerai Compute:**
-
-```python
-from numerapi import NumerAPI
-napi = NumerAPI(public_id="...", secret_key="...")   # key needs the upload_submission scope
-napi.model_upload("artifacts/xgboost_model.pkl", model_id="<your-model-uuid>",
-                  docker_image="Python 3.11", data_version="v5.3")
+.venv/Scripts/python -m pytest -q
+.venv/Scripts/python -m numerai_models.cli download                      # 8.4 GB
+.venv/Scripts/python -m numerai_models.cli experiment --features medium
 ```
 
 ## Current status
 
-Latest validation diagnostics for the xgboost model (run 2026-09-27, before feature neutralization was added):
+Mean scores over 283 weekly dates, January 2019 to May 2024:
 
-| Metric | Value |
-| --- | --- |
-| Validation CORR (mean) | 0.0421 |
-| Validation CORR (std) | 0.0530 |
-| Validation Sharpe | 0.795 |
-| Feature-neutral CORR v3 (mean) | 0.0363 |
-| Corr to example predictions | 0.649 |
+| Model | NCORR | NBMC | 90% interval for NBMC | Weekly churn |
+| --- | --- | --- | --- | --- |
+| Numerai benchmark | 0.0442 | 0 | - | 0.068 |
+| XGBoost, small features | 0.0175 | -0.0035 | -0.0069 to 0.0000 | 0.058 |
+| XGBoost, medium features | 0.0342 | 0.0012 | -0.0007 to 0.0032 | 0.067 |
+
+No model has a proven edge beyond the benchmark yet.
