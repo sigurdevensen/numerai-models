@@ -36,3 +36,28 @@
 - Uploading and staking stay out of scope until explicitly requested.
 
 Sources: [scoring](https://docs.numer.ai/numerai-tournament/scoring), [staking](https://docs.numer.ai/numerai-tournament/staking), [data](https://docs.numer.ai/numerai-tournament/data), [model uploads](https://docs.numer.ai/numerai-tournament/submissions/model-uploads), [Unity release](https://forum.numer.ai/t/the-unity-data-release/8367), [Compute runner](https://github.com/numerai/numerai-predict)
+
+## Next session (written 2026-12-23, evening)
+**Where it stands:** steps 1–3 are done and step 4 is partly done. Best development recipe: LightGBM, all features, `target_jupiter_60`, half the benchmark removed. NBMC 0.0062 (90% interval 0.0036 to 0.0088), NCORR 0.0326, weekly churn 0.089. The holdout is unopened.
+
+**Settled:**
+- All features beat medium by 0.0037 NBMC (0.0017 to 0.0056).
+- LightGBM replaced xgboost: same score within noise, over 10x faster.
+- The benchmark-residual and `target_irina_60` targets did not beat the main target.
+- Removing half the benchmark adds 0.0017 NBMC (0.0010 to 0.0025) but raises churn. Removing all of it puts weekly churn at 0.114, over the 0.1 penalty line.
+
+**To do, in order:**
+1. Commit the uncommitted work from 23 December.
+2. Run the three capacity tests one at a time. They were stopped before the first fold finished, so start them fresh, without `--resume`. Rough guess: 2 hours in total.
+   ```bash
+   .venv/Scripts/python -m numerai_models.cli experiment --features all --benchmark-removal 0 0.5 --name lgbm-step2 --step 2
+   .venv/Scripts/python -m numerai_models.cli experiment --features all --benchmark-removal 0 0.5 --name lgbm-depth6 --params '{"max_depth": 6, "num_leaves": 64}'
+   .venv/Scripts/python -m numerai_models.cli experiment --features all --benchmark-removal 0 0.5 --name lgbm-rounds5000 --rounds 5000
+   .venv/Scripts/python -m numerai_models.cli blend lgbm-all/target_jupiter_60 lgbm-step2/target_jupiter_60 lgbm-depth6/target_jupiter_60 lgbm-rounds5000/target_jupiter_60 --name blend-capacity --benchmark-removal 0 0.5
+   ```
+   Quotes are for Git Bash. Watch memory on `lgbm-step2`: it loads twice the rows.
+3. Keep a change only if its paired NBMC interval against `lgbm-all` is above zero.
+4. Test feature neutralization (0–1), the last untested lever in step 4.
+5. If churn is still near 0.1, try averaging models. Averaging xgboost, LightGBM and the irina model gave churn 0.076 at the same 0.0062 NBMC.
+6. Freeze one recipe, then ask the user before opening the holdout. It can be used only once.
+7. Build `holdout` and `export` (steps 6–8). Re-check the scoring docs around 1 January, when the switch to `16×NBMC + 32×NMMC` is planned.

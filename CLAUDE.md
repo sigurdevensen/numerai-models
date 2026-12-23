@@ -4,8 +4,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Status: being rebuilt for Numerai v6
 
-The plan is `docs/superpowers/plans/2026-12-22-numerai-v6-rework.md`. Update this section,
-Commands and Layout as each step lands.
+The plan is `docs/superpowers/plans/2026-12-22-numerai-v6-rework.md`. Update this section
+and Commands as each step lands.
 
 - Done: environment, data, splits, scoring, walk-forward `experiment` command.
 - In progress: baselines and one-lever-at-a-time tests. Results are in `experiments.csv`.
@@ -79,8 +79,9 @@ Windows, Python 3.11, CPU only (32 GB RAM, limited disk space). `.venv` holds `r
 which pins Compute's Python 3.11 versions. The system Python has newer versions, so don't train or
 export with it. `numerai-tools` is the exception: 0.7.2 locally for scoring, 0.4.0 on Compute.
 
-Training streams data into xgboost in batches (`model.Batches`). Don't load the full feature
-matrix instead: with all features it ran the machine out of memory.
+Training uses LightGBM, built from int8 arrow tables (`model.matrix`). Don't load the full float
+matrix for training instead: with all features it ran the machine out of memory. xgboost was
+dropped because it is over 10x slower beyond a few hundred features, with no better score.
 
 ## Commands
 
@@ -91,18 +92,16 @@ python -m venv .venv
 
 .venv/Scripts/python -m pytest -q
 .venv/Scripts/python -m numerai_models.cli download                     # 8.4 GB
-.venv/Scripts/python -m numerai_models.cli experiment --features medium # about 25 min
+.venv/Scripts/python -m numerai_models.cli experiment --features all    # about 20 min
 ```
 
 `experiment` options: `--benchmark-removal 0 0.5 1` scores variants, `--reuse` rescores saved
-predictions without training, `--resume` continues an interrupted run. Run one at a time.
+predictions without training, `--resume` continues an interrupted run. Run one at a time. `--targets`
+and `--params` (JSON) set the training targets and model overrides. `blend NAME/TARGET ... --name X`
+scores saved predictions and their mean, with paired NBMC differences from the first one.
 
 ## Layout
 
-- `src/numerai_models/`: `data.py` (download, streaming reads), `splits.py` (purged folds, pinned
-  holdout), `model.py` (XGBoost), `scoring.py` (NCORR, NBMC, churn, bootstrap), `predict.py`
-  (postprocessing shared by backtests and the future pickle), `cli.py`.
-- `tests/`: synthetic data only; includes score parity with `numerai-tools`.
 - `experiments.csv`: committed log of every run. `data/` and `artifacts/` are gitignored.
 
 ## Git
