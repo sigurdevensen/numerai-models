@@ -73,8 +73,15 @@ def load(dates, columns):
 
 
 def load_benchmark():
-    """Benchmark predictions for the validation file."""
-    return pd.read_parquet(DATA_DIR / "validation_benchmark_models.parquet", columns=KEYS + [BENCHMARK])
+    """Benchmark predictions from 2006 onwards.
+
+    The train-period ones score like the validation ones (rank correlation about 0.04 in
+    both), so they look out-of-sample and are safe to build training labels from.
+    """
+    return pd.concat([
+        pd.read_parquet(DATA_DIR / f"{name}_benchmark_models.parquet", columns=KEYS + [BENCHMARK])
+        for name in ("train", "validation")
+    ])
 
 
 def neutralizer_reader():

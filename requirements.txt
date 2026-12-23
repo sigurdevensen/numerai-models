@@ -5,9 +5,11 @@ pyarrow==21.0.0
 scipy==1.16.0
 scikit-learn==1.6.1
 xgboost==3.0.2
+lightgbm==4.6.0
 cloudpickle==3.1.1
 
 # Local only: Compute has numerai-tools 0.4.0, so predict() must not import it.
 numerai-tools==0.7.2
+cffi==1.17.1  # lets LightGBM read arrow tables
 numerapi==3.1.1
 pytest==8.1.1

@@ -79,3 +79,11 @@ def summarize(scores):
     out["nbmc_low"], out["nbmc_high"] = zip(*intervals.loc[out.index])
     out["weeks"] = scores.groupby("model", sort=False).size()
     return out
+
+
+def paired(scores, reference):
+    """Mean NBMC difference from `reference`, with a 90% interval from paired weeks."""
+    nbmc = scores["nbmc"].unstack("model")
+    diff = nbmc.drop(columns=reference).sub(nbmc[reference], axis=0)
+    rows = {m: (diff[m].mean(), *block_bootstrap(diff[m])) for m in diff}
+    return pd.DataFrame.from_dict(rows, orient="index", columns=["mean", "low", "high"])

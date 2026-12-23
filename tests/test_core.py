@@ -1,14 +1,15 @@
 from datetime import date, timedelta
 
+import lightgbm as lgb
 import numpy as np
 import pandas as pd
 import pytest
 from numerai_tools.scoring import neutral_contribution, neutral_correlation
 from numerai_tools.signals import neutral_churn
 
-from numerai_models import scoring, splits
+from numerai_models import model, scoring, splits
 from numerai_models.data import BENCHMARK, TARGET
-from numerai_models.predict import postprocess
+from numerai_models.predict import blend, gaussian_rank, postprocess
 
 DATES = [(date(2003, 1, 3) + timedelta(weeks=i)).isoformat() for i in range(1238)]
 
@@ -90,3 +91,53 @@ def test_postprocess_removes_benchmark_and_keeps_index():
     assert out.index.equals(raw.index) and out.between(0, 1).all()
     assert abs(out.corr(b, method="spearman")) < 0.05
     assert postprocess(raw, b, 0.0).corr(raw, method="spearman") == pytest.approx(1)
+
+
+def test_benchmark_residual_is_uncorrelated_with_benchmark_per_date():
+    rng = np.random.default_rng(3)
+    n = 600
+    frame = pd.DataFrame({"date": np.repeat(["a", "b", "c"], n // 3), BENCHMARK: rng.normal(size=n)})
+    frame[TARGET] = 0.5 + 0.1 * frame[BENCHMARK] + rng.normal(size=n)
+    frame.loc[frame["date"] == "c", BENCHMARK] = np.nan  # dates before the benchmark starts
+    out = model.benchmark_residual(frame)
+    assert out.index.equals(frame.index) and out[frame["date"] == "c"].isna().all()
+    for d in ("a", "b"):
+        rows = frame["date"] == d
+        assert abs(np.corrcoef(out[rows], gaussian_rank(frame.loc[rows, BENCHMARK]))[0, 1]) < 1e-9
+        assert out[rows].corr(frame.loc[rows, TARGET]) > 0.9
+
+
+def test_missing_labels_do_not_affect_the_fit():
+    rng = np.random.default_rng(4)
+    x = pd.DataFrame(rng.integers(0, 5, (2000, 6)), columns=list("uvwxyz")).astype("float32")
+    y = pd.Series(x["u"] + rng.normal(size=2000))
+    y[1000:] = np.nan
+    params = {"feature_fraction": 1.0, "learning_rate": 0.1, "min_data_in_leaf": 1}
+    got = model.train(lgb.Dataset(x, params=model.PARAMS).construct(), y, rounds=20, params=params)
+    want = model.train(lgb.Dataset(x[:1000], params=model.PARAMS).construct(), y[:1000], rounds=20, params=params)
+    np.testing.assert_allclose(got.predict(x), want.predict(x), atol=1e-4)
+
+
+def test_one_matrix_can_be_refitted_to_another_target():
+    rng = np.random.default_rng(7)
+    x = pd.DataFrame(rng.integers(0, 5, (2000, 6)), columns=list("uvwxyz")).astype("float32")
+    params = {"feature_fraction": 1.0, "learning_rate": 0.1}
+    shared = lgb.Dataset(x, params=model.PARAMS).construct()
+    model.train(shared, x["u"], rounds=20, params=params)
+    got = model.train(shared, x["v"], rounds=20, params=params)
+    want = model.train(lgb.Dataset(x, params=model.PARAMS).construct(), x["v"], rounds=20, params=params)
+    np.testing.assert_allclose(got.predict(x), want.predict(x))
+
+
+def test_blend_weights_members_equally_whatever_their_scale():
+    rng = np.random.default_rng(5)
+    a, b = pd.Series(rng.normal(size=500)), pd.Series(rng.normal(size=500))
+    mixed = blend(pd.DataFrame({"a": a, "b": 1000 * b}))
+    assert mixed.corr(a) == pytest.approx(mixed.corr(b), abs=0.05)
+
+
+def test_paired_difference_against_reference():
+    index = pd.MultiIndex.from_product([range(100), ["a", "b"]], names=["date", "model"])
+    noise = np.repeat(np.random.default_rng(6).normal(size=100), 2)
+    scores = pd.DataFrame({"nbmc": noise + np.tile([0, 0.01], 100)}, index=index)
+    assert scoring.paired(scores, "a").loc["b"].to_numpy() == pytest.approx([0.01] * 3)
