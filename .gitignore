@@ -1,14 +1,13 @@
-example-scripts
-v5.3
-
-# pixi environments (pixi.lock IS committed for reproducibility)
-.pixi/*
-!.pixi/config.toml
-
-# python
+.venv/
 __pycache__/
 *.pyc
+*.egg-info/
+.pytest_cache/
+example-scripts/
 
-# training outputs (regenerate via src/train.mojo)
+# downloaded datasets
+data/
+
+# models and out-of-fold predictions
 artifacts/*
 !artifacts/.gitkeep
